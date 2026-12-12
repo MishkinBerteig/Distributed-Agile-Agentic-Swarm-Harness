@@ -19,8 +19,8 @@ from app import models
 from app import prompts as P
 from app.engine import DEFER_SECONDS, ESCALATE_AFTER
 from app.config import Settings
-from app.agent_tools import (MESSAGE_MAX_CHARS, MESSAGES_PER_ATTEMPT, VOTING_TOOL_NAMES,
-                             tool_specs)
+from app.agent_tools import (MESSAGE_MAX_CHARS, MESSAGES_PER_ATTEMPT, NOTE_MAX_CHARS,
+                             VOTING_TOOL_NAMES, tool_specs)
 from app.llm import NUDGE, TRANSCRIPT_CHARS, LLMClient
 from app.repo import MESSAGES_PER_READ
 from app.tools import READ_LIMIT_CHARS
@@ -136,6 +136,13 @@ COORD_MESSAGES = [
     SimpleNamespace(from_name="Delivery-1", from_team="Primes",
                     text="The Docs site page documents primes_between(), which primes.py does "
                          "not have.")]
+#: The roster team_roster returns (docs/DESIGN-0.5.md section 4.3): each delivery agent's load,
+#: record and standing note, plus the sample agent's own note.
+ROSTER = ("- Delivery-1 (you): Mission Delivery, agent type DAASH built-in agent, can edit_files; "
+          "busy on 'Implement primes'; 4 Done, 0 Failed, 1 rework\n"
+          "- Delivery-2: Mission Delivery, agent type Codex, can edit_files, run_code; idle; "
+          "2 Done, 0 Failed, 0 rework; note: \"tests run headless\"")
+MY_NOTE = "primes.py is mine; the README example in it is final"
 
 
 def _system(role: str, with_team: bool = True) -> str:
@@ -369,12 +376,16 @@ def _jobs() -> list[dict]:
                    "The workspace file listing and any team proposal awaiting its vote.",
                    f"Messages from your team: the agent's unread team messages (up to "
                    f"{MESSAGES_PER_READ}), which are then marked read, and one line naming the "
-                   "messaging tools."],
+                   "messaging tools.",
+                   "Your teammates: the same roster team_roster returns — each delivery agent's "
+                   "load and record (Done / Failed / rework) and its standing note — plus the "
+                   "agent's own note, if it left one."],
              reply=f"Tool calls, ending with submit, within {lim.max_tool_steps} steps.",
              checked="If the agent answers in text without submitting, it is reminded once. "
                      "Not submitting counts as a failed attempt.",
              example=lambda: P.work_prompt(TASK, TASK.criteria, None, "", (),
-                                           capabilities=NATIVE, messages=MESSAGES)),
+                                           capabilities=NATIVE, messages=MESSAGES,
+                                           roster=ROSTER, my_note=MY_NOTE)),
         dict(role="delivery", id="work-cli", name="Do the work (external agent)",
              when="A task assigned to an OpenClaude, Claude Code, Codex, OpenClaw or Hermes Agent "
                   "agent is In Progress. "
@@ -383,12 +394,14 @@ def _jobs() -> list[dict]:
                    "questions\". The agent works on a copy of the workspace with its own tools.",
                    "A paragraph naming DAASH's tools, which it reaches through DAASH's MCP "
                    "server (see DAASH tools for external agents).",
-                   "Messages from your team, as for the built-in agent."],
+                   "Messages from your team, as for the built-in agent.",
+                   "Your teammates, as for the built-in agent."],
              reply="The CLI's final message is the summary. The runner then runs the task's "
                    "command checks and sends the files and results back.",
              checked="The changed files are validated and applied to the shared workspace.",
              example=lambda: P.remote_work_prompt(TASK, TASK.criteria, None, "",
-                                                  capabilities=CLI, messages=MESSAGES)),
+                                                  capabilities=CLI, messages=MESSAGES,
+                                                  roster=ROSTER, my_note=MY_NOTE)),
         dict(role="delivery", id="vote", name="Vote on a new team",
              when="A delivery agent proposes a new team. Every delivery agent of the team that "
                   "has not voted is asked; the majority decides.",
@@ -550,6 +563,16 @@ def _tools_section() -> str:
         "in the recipient's next work prompt and are then marked read; "
         "<code>read_messages</code> fetches new ones during the work. The Swarm Coordinator "
         "reads its messages when it plans the swarm and in the vision review.</p>"
+        '<h3 id="notes">Standing notes</h3>'
+        "<p><code>leave_note</code> saves one standing note of up to "
+        f"{NOTE_MAX_CHARS:,} characters per agent; the latest write replaces the earlier one. "
+        "The note rides along in every work prompt of the same team (\"Your note to them\") "
+        "and appears next to the agent in <code>team_roster</code>, so teammates and DAASH "
+        "learn what an agent wants them to know &mdash; ownership, environment quirks, "
+        "anything worth repeating. The roster also shows each delivery agent's current record "
+        "(tasks Done and Failed, reworks), and DAASH gives new work to the least-loaded "
+        "capable agent; an agent whose harness keeps failing tasks hands its rework to a "
+        "different agent type.</p>"
         + "</section>")
 
 

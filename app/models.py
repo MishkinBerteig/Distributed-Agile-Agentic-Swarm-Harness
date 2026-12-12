@@ -437,6 +437,15 @@ class AgentMessage(BaseModel):
     to_name: Optional[str] = None
 
 
+class AgentNote(BaseModel):
+    """One agent's standing note to its teammates (docs/DESIGN-0.5.md section 4.2). Last
+    write wins; no read state."""
+    agent_id: str
+    swarm_id: str
+    note: str
+    updated_at: datetime
+
+
 class ConnectedAgent(BaseModel):
     """An existing agent DAASH reaches over the network (docs/DESIGN-0.4.md section 5.1). The
     bearer DAASH sends (`token`) and the MCP token hash are never part of the API form."""

@@ -1,6 +1,9 @@
-"""Model routing (learning mechanism 3, docs/DESIGN-0.1.md section 6.6). Pure."""
+"""Model routing (learning mechanism 3, docs/DESIGN-0.1.md section 6.6) and the per-agent
+evidence 0.5 assigns work with (docs/DESIGN-0.5.md section 2). Pure."""
 from __future__ import annotations
 
+from dataclasses import dataclass
+from datetime import datetime
 from typing import Any, Iterable, Mapping, Optional
 
 from app.models import (CONFIG_HARNESSES, CONNECTED_HARNESS, AgentRole, Complexity,
@@ -10,6 +13,59 @@ CLASSIFIER_ROLE = "classifier"
 MIN_STATS_SAMPLES = 5
 MIN_SUCCESS_RATE = 0.5
 _DEFAULT_COMPLEXITY = Complexity.MODERATE.value
+
+
+@dataclass
+class AgentEvidence:
+    """What the swarm has observed about one delivery agent (docs/DESIGN-0.5.md section 2)."""
+    agent_id: str
+    harness: str
+    done: int = 0                 # tasks this agent was assigned that reached Done
+    failed: int = 0               # tasks it was assigned that reached Failed
+    reworks: int = 0              # Done tasks that took more than one attempt
+    busy: bool = False            # holds an In-Progress or Review task
+    last_active_at: Optional[datetime] = None
+
+    def record(self) -> str:
+        """One line for the roster: '3 Done, 1 Failed, 0 rework'."""
+        return f"{self.done} Done, {self.failed} Failed, {self.reworks} rework"
+
+
+def swarm_evidence(agents: Iterable[Any], tasks: Iterable[Any]) -> dict[str, AgentEvidence]:
+    """agent id -> AgentEvidence, derived from the tasks each agent was assigned
+    (docs/DESIGN-0.5.md section 2). Pure; no I/O."""
+    ev: dict[str, AgentEvidence] = {}
+    for a in agents:
+        if a.role == AgentRole.MISSION_DELIVERY.value:
+            ev[a.id] = AgentEvidence(agent_id=a.id, harness=a.harness,
+                                     last_active_at=a.last_active_at)
+    for t in tasks:
+        e = ev.get(t.assigned_agent_id or "")
+        if e is None:
+            continue
+        if t.status == "Done":
+            e.done += 1
+            if (t.attempts or 1) > 1:
+                e.reworks += 1
+        elif t.status == "Failed":
+            e.failed += 1
+        elif t.status in ("In-Progress", "Review"):
+            e.busy = True
+    return ev
+
+
+def harness_rates(stats: Mapping[tuple[str, str, str], tuple[int, int]],
+                  harness: str) -> tuple[float, int]:
+    """(success rate, sample count) over every (harness, model, complexity) cell of one
+    harness. None when the harness has fewer than MIN_STATS_SAMPLES outcomes."""
+    succ = total = 0
+    for (h, _model, _cx), (s, n) in stats.items():
+        if h == harness:
+            succ += s
+            total += n
+    if total < MIN_STATS_SAMPLES:
+        return None  # type: ignore[return-value]
+    return succ / total, total
 
 
 def ladder(config: SwarmConfig) -> list[str]:
@@ -45,6 +101,11 @@ def _resolve_allowed(model: str, config: SwarmConfig) -> str:
     return lad[-1]
 
 
+def _is_v2_stats(stats: Mapping[Any, Any]) -> bool:
+    """True when `stats` is keyed (harness, model, complexity) — any key is a 3-tuple."""
+    return bool(stats) and all(isinstance(k, tuple) and len(k) == 3 for k in stats)
+
+
 def _ladder_index(model: str, lad: list[str], config: SwarmConfig) -> int:
     """Index of `model` in the working ladder (nearest position if absent)."""
     if model in lad:
@@ -62,13 +123,18 @@ def _ladder_index(model: str, lad: list[str], config: SwarmConfig) -> int:
 
 
 def choose_model(role: str, config: SwarmConfig, complexity: Optional[str] = None,
-                 attempts: int = 0, stats: Optional[dict] = None) -> str:
+                 attempts: int = 0, stats: Optional[dict] = None,
+                 harness: Optional[str] = None) -> str:
     """Pick the model for a job.
 
     Judges, the classifier and the coordinator use their configured model.
     Delivery starts at its configured rung (+1 for complex work, +1 when
     learned stats show that rung failing for this complexity), then climbs one
     rung per prior failed attempt, capped at the top of the ladder.
+
+    `stats` is keyed `(model, complexity)` (0.4.1) or `(harness, model, complexity)`
+    (0.5, docs/DESIGN-0.5.md section 5). With the 3-tuple keys and `harness`, only
+    the outcomes of that harness count; without it every harness counts.
     """
     role = getattr(role, "value", role)
     rm = config.role_models
@@ -94,8 +160,17 @@ def choose_model(role: str, config: SwarmConfig, complexity: Optional[str] = Non
         idx += 1
     idx = min(idx, top)
     if stats:
-        succ, total = stats.get((lad[idx], cx), (0, 0))
-        if total >= MIN_STATS_SAMPLES and succ / total < MIN_SUCCESS_RATE:
+        if _is_v2_stats(stats) and harness is not None:
+            succ, total = 0, 0
+            for (h, m, c), (s, n) in stats.items():
+                if h == harness and m == lad[idx] and c == cx:
+                    succ += s
+                    total += n
+            failing = total >= MIN_STATS_SAMPLES and succ / total < MIN_SUCCESS_RATE
+        else:
+            succ, total = stats.get((lad[idx], cx), (0, 0))
+            failing = total >= MIN_STATS_SAMPLES and succ / total < MIN_SUCCESS_RATE
+        if failing:
             idx += 1
     idx += max(0, attempts)
     return lad[min(idx, top)]
@@ -107,6 +182,18 @@ def routing_stats(outcomes: Iterable[tuple[str, Optional[str], bool]]
     acc: dict[tuple[str, str], list[int]] = {}
     for model, complexity, success in outcomes:
         cell = acc.setdefault((model, _norm_complexity(complexity)), [0, 0])
+        cell[0] += 1 if success else 0
+        cell[1] += 1
+    return {k: (v[0], v[1]) for k, v in acc.items()}
+
+
+def routing_stats_v2(outcomes: Iterable[tuple[str, str, Optional[str], bool]]
+                     ) -> dict[tuple[str, str, str], tuple[int, int]]:
+    """(harness, model, complexity) -> (successes, total); None complexity counts as
+    'moderate' (docs/DESIGN-0.5.md section 5)."""
+    acc: dict[tuple[str, str, str], list[int]] = {}
+    for harness, model, complexity, success in outcomes:
+        cell = acc.setdefault((harness, model, _norm_complexity(complexity)), [0, 0])
         cell[0] += 1 if success else 0
         cell[1] += 1
     return {k: (v[0], v[1]) for k, v in acc.items()}

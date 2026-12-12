@@ -105,11 +105,11 @@ swarm to achieve the vision. The configuration also includes resource limits
 optionally stated in wall-clock time, token budgets, maximum simultaneous
 agents, budget and core "Values and Principles" set at a global level.
 
-## Status: 0.4.1
+## Status: 0.5
 
-DAASH 0.4.1 (tag `v0.4.1`) runs a swarm as described above, from the vision
-to verified artifacts. [PLAN.md](PLAN.md) has the plan, the history of each
-milestone and what comes next. Releases are on
+DAASH 0.5 runs a swarm as described above, from the vision to verified
+artifacts. [PLAN.md](PLAN.md) has the plan, the history of each milestone and
+what comes next. Releases are on
 [GitHub](https://github.com/MishkinBerteig/Distributed-Agile-Agentic-Swarm-Harness/releases).
 
 What is built, section by section:
@@ -139,6 +139,13 @@ What is built, section by section:
   rates each task's complexity to pick its starting model, and routing moves
   up a model ladder (`instant → fast → great → amazing` by default) on
   failures and on learned success rates.
+- **Self-organizing teams:** new work goes to the least-loaded capable
+  delivery agent, chosen from the team's live evidence (tasks Done, Failed and
+  reworked per agent). Every work prompt shows the team roster with each
+  agent's load, record and a standing note the agent left for its teammates
+  (`leave_note`); an agent whose harness keeps failing tasks hands its rework
+  to a different agent of a healthy harness instead of retrying. The Agents
+  page roster shows each delivery agent's note and record.
 - **Configuration:** allowed harnesses and models, a model per role
   (including the Swarm Coordinator's), and limits: tokens, wall-clock time,
   USD budget, simultaneous agents, teams, tasks per team and attempts per
@@ -224,19 +231,23 @@ out.
 
 - [PLAN.md](PLAN.md): the plan, current status and what comes next.
 - [docs/DESIGN-0.1.md](docs/DESIGN-0.1.md) to
-  [docs/DESIGN-0.4.md](docs/DESIGN-0.4.md): the design of each milestone, and
-  [docs/DESIGN-0.4.1.md](docs/DESIGN-0.4.1.md): real embeddings for search.
+  [docs/DESIGN-0.4.md](docs/DESIGN-0.4.md): the design of each milestone, plus
+  [docs/DESIGN-0.4.1.md](docs/DESIGN-0.4.1.md): real embeddings for search,
+  and [docs/DESIGN-0.5.md](docs/DESIGN-0.5.md): self-organizing teams.
 - [docs/RUNNER.md](docs/RUNNER.md): runners for agent CLIs.
 - [docs/AGENT-HOSTS.md](docs/AGENT-HOSTS.md): agent hosts.
 - DAASHboard Help: the prompts guide (rendered live from the code) and
   connecting agents.
 
-## Known limitations (0.4.1)
+## Known limitations (0.5)
 
 - The built-in harness only edits files. Running code comes from the runner
   harnesses and command checks. Automation scripts are recorded, not run.
 - Judges are LLMs: their verdicts are good, not infallible. Only a command
   check proves that tests pass.
+- Work goes to the least-loaded capable agent and a failing harness's rework
+  goes elsewhere, but evidence only builds up once tasks finish: early in a
+  swarm every agent looks equally healthy.
 - Tasks are embedded and indexed, but nothing searches them yet: search
   covers learnings and memories.
 - Right after the embedding model changes, items the embedder has not

@@ -21,6 +21,7 @@ from app.models import (
     TaskStatus,
     TeamStatus,
 )
+from app.routing import AgentEvidence, MIN_STATS_SAMPLES, MIN_SUCCESS_RATE, harness_rates
 
 # ---------------------------------------------------------------------------
 # Swarm lifecycle
@@ -186,10 +187,20 @@ def work_in_flight(team_id: str, teams: list, tasks: list[Task]) -> bool:
     return False
 
 
-def idle_delivery_agents(team_agents: list[Agent], team_tasks: list[Task]) -> list[Agent]:
-    """Delivery agents that are idle and own no In-Progress/Review task, least recently active
-    first (never-active agents first, then by name), so work rotates across a team's agents and
-    therefore across its harnesses instead of always going to Delivery-1."""
+def idle_delivery_agents(team_agents: list[Agent], team_tasks: list[Task],
+                         evidence: Optional[dict[str, AgentEvidence]] = None,
+                         harness_stats: Optional[dict] = None) -> list[Agent]:
+    """Delivery agents that are idle and own no In-Progress/Review task, best-fit first
+    (docs/DESIGN-0.5.md section 3):
+
+    1. load — fewest In-Progress/Review tasks on the team (from `evidence`);
+    2. learned weakness — agents whose harness has a recorded success rate below
+       MIN_SUCCESS_RATE (>= MIN_STATS_SAMPLES outcomes) sort after the rest;
+    3. least recently active (never-active agents first), then by name.
+
+    Without `evidence`/`harness_stats` the order is exactly 0.4.1's rotation (least
+    recently active first, then by name), so existing callers are unaffected.
+    """
     busy_ids = {t.assigned_agent_id for t in team_tasks
                 if t.assigned_agent_id
                 and t.status in (TaskStatus.IN_PROGRESS.value, TaskStatus.REVIEW.value)}
@@ -197,8 +208,30 @@ def idle_delivery_agents(team_agents: list[Agent], team_tasks: list[Task]) -> li
             if a.role == AgentRole.MISSION_DELIVERY.value
             and a.state == AgentState.IDLE.value
             and a.id not in busy_ids]
-    return sorted(idle, key=lambda a: (a.last_active_at is not None,
-                                       a.last_active_at or datetime.min, a.name))
+    if evidence is None and harness_stats is None:
+        return sorted(idle, key=lambda a: (a.last_active_at is not None,
+                                           a.last_active_at or datetime.min, a.name))
+
+    # An agent marked busy in the evidence owns a task that is being worked on or
+    # reviewed (state may still read idle between jobs); it is not a candidate.
+    candidates = [a for a in idle if not (evidence or {}).get(a.id, AgentEvidence(
+        agent_id=a.id, harness="")).busy]
+
+    def load(a: Agent) -> int:
+        return sum(1 for t in team_tasks
+                   if t.assigned_agent_id == a.id
+                   and t.status in (TaskStatus.IN_PROGRESS.value,
+                                    TaskStatus.REVIEW.value))
+
+    def weak(a: Agent) -> int:
+        if harness_stats is None:
+            return 0
+        rate = harness_rates(harness_stats, a.harness)
+        return 1 if rate is not None and rate[0] < MIN_SUCCESS_RATE else 0
+
+    return sorted(candidates, key=lambda a: (load(a), weak(a),
+                                             a.last_active_at is not None,
+                                             a.last_active_at or datetime.min, a.name))
 
 
 def lacks(agent: Agent, task: Task) -> list[str]:
@@ -239,13 +272,36 @@ def connected_load(agents: list[Agent], tasks: list[Task]) -> dict[str, int]:
 
 def handover_target(current: Agent, task: Task, team_agents: list[Agent],
                     team_tasks: list[Task]) -> Optional[Agent]:
-    """Escalation by handover (docs/DESIGN-0.4.md section 5.6): the least recently active idle
-    delivery agent of the team, other than `current` (and not another row of the same connected
-    agent), that has every capability the task needs; None = the same agent tries again."""
+    """Escalation by handover (docs/DESIGN-0.4.md section 5.6): the best-fit idle
+    delivery agent of the team (0.5 order, docs/DESIGN-0.5.md section 3), other than
+    `current` (and not another row of the same connected agent), that has every
+    capability the task needs; None = the same agent tries again."""
     same = (lambda a: a.harness == CONNECTED_HARNESS and current.harness == CONNECTED_HARNESS
             and bool(a.provider) and a.provider == current.provider)
     for a in idle_delivery_agents(team_agents, team_tasks):
         if a.id != current.id and not same(a) and not lacks(a, task):
+            return a
+    return None
+
+
+def rework_target(current: Agent, task: Task, team_agents: list[Agent],
+                  team_tasks: list[Task],
+                  harness_stats: Optional[dict] = None) -> Optional[Agent]:
+    """The team member that should retry a task on rework, or None to keep the current one
+    (docs/DESIGN-0.5.md section 3.1).
+
+    Returns a different idle delivery agent when the evidence says switching is warranted —
+    the current agent's harness has a recorded success rate below MIN_SUCCESS_RATE with at
+    least MIN_STATS_SAMPLES outcomes — and the other agent has every capability the task
+    needs (degraded take, `can_take`, applies). Without `harness_stats` nothing is ever
+    switched on evidence; capability-driven reassignment is separate (jobs.py)."""
+    if harness_stats is None:
+        return None
+    rate = harness_rates(harness_stats, current.harness)
+    if rate is None or rate[0] >= MIN_SUCCESS_RATE:
+        return None
+    for a in idle_delivery_agents(team_agents, team_tasks):
+        if a.id != current.id and a.harness != current.harness and not lacks(a, task):
             return a
     return None
 

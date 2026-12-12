@@ -271,19 +271,52 @@ Until then the images had no model and `DAASH_EMBEDDING_USE_MODEL=true` fell bac
   - a switch back to the built-in model.
   - Evidence is in `agents-workspace/v0.4.1-embeddings/`.
 
-### After 0.4 (in priority order)
-1. Self-organizing teams: routing becomes dynamic, with team members aware of each other (0.4 adds messaging and
-   the roster tool, and hands a connected agent's failed task to another member instead of escalating a model).
-2. Harden remote runs: per-harness model/cost accounting in metrics, per-runner concurrency vs gateway capacity,
+### Milestone 0.5 — Self-organizing teams: evidence-based routing + team awareness (done; tagged `v0.5`, GitHub release pending)
+Design: docs/DESIGN-0.5.md. Backlog item 1 from "After 0.4": routing becomes dynamic (which agent, which model —
+chosen from observed evidence), and team members become aware of each other (the roster carries live load,
+results and a standing note; a member's failure is routed around).
+- [x] **Evidence** (`app/routing.py`, pure): `AgentEvidence` (done / failed / reworks / busy, derived from the
+  tasks each agent was assigned — no new tables) and `swarm_evidence(agents, tasks)`. `routing_stats_v2` keys
+  outcomes by `(harness, model, complexity)`, so an agent's own harness is part of the evidence;
+  `harness_rates` reports a harness's success rate once it has ≥ 5 outcomes (`MIN_STATS_SAMPLES`).
+- [x] **Dynamic assignment** (`app/policy.py`, pure): `idle_delivery_agents` orders by capability, then **load**
+  (fewest In-Progress/Review tasks), then the agent's learned harness success, then least-recently-active, then
+  name. `rework_target` (replacing `_reassign_if_incapable`): on every rework/Failed attempt the evidence
+  reconsiders the agent — a harness with ≥ 5 outcomes and a success rate below 50% hands its rework to an idle
+  agent of a different harness (an info event says why), falling back to the existing rotation. Model escalation
+  stays for native agents; handover stays for connected agents; both now trigger off the evidence.
+- [x] **Awareness** (`app/agent_tools.py`, `app/prompts.py`, `app/repo.py`): `team_roster` adds each delivery
+  agent's load, record (Done / Failed / rework) and standing note; the work prompts carry a "Your teammates"
+  block (roster + the agent's own note, "Your note to them"). New `leave_note(text)` tool (≤ 1000 chars, one
+  note per agent, last write wins) in the MCP server and the built-in agent's tools.
+- [x] **Schema** (`f0a3c0d0e008`, reversible): `agent_notes` (one row per agent, dies with agent and swarm).
+- [x] **API + DAASHboard:** `GET /swarms/{id}/board` carries each team's `notes` and `evidence`; the team's
+  roster card shows the standing note (chip with the note in its tooltip) and a Record column (Done / Failed /
+  rework) per delivery agent. Help documents the notes and the evidence-based assignment.
+- [x] **Embedder unbroken** (build fix, 2026-12-11): Hugging Face replaced gte-base-en-v1.5's config on
+  2026-11-21 ("native Transformers config", `model_type: gte`, no model code left), which the pinned
+  transformers 4.57.6 could not load — the embedder image stopped building. The image moves to
+  `transformers==5.23.0` (the config's own declared version; 5.x has a native `gte` that handles the rotary
+  position ids the old 4.57 pin was working around). Verified: bake, save, offline reload and a 768-dimension
+  embedding, with no network.
+- [x] Tests: unit 797; integration 236 (least-loaded commits, rework leaves a failing harness for a different
+  one, standing notes in prompts and roster, migration both ways); e2e 17 (two new scenarios: the note reaches
+  the next work prompt and the teammates block; the evidence-driven rework, seeding routing outcomes straight
+  into the database — no REST endpoint produces them).
+- [ ] Live (manual, per milestone habit): a two-agent swarm on the dev stack where one delivery agent leaves a
+  note and the rework lands elsewhere; evidence in `agents-workspace/v05-live/`.
+
+### After 0.5 (in priority order)
+1. Harden remote runs: per-harness model/cost accounting in metrics, per-runner concurrency vs gateway capacity,
    runner auto-update, HTTPS deployment notes; enable `DAASH_API_TOKEN` by default when the coordinator is
    published beyond localhost. Capability-aware Mission Judgement approval; keep external agents inside their
    task's scope (a Claude Code agent also wrote the next task's tests); more adapters.
-3. Run agent-written automation scripts (learning mechanism 2) on runners, building on command checks; a
+2. Run agent-written automation scripts (learning mechanism 2) on runners, building on command checks; a
    command-check scenario in e2e; let the native harness request runner execution.
-4. Research tools for the native harness (web fetch/search with required citations) so fact-checking is grounded.
-5. Long soak run at README scale (10M+ tokens); richer RAG over transcripts (and a use for the task vectors);
+3. Research tools for the native harness (web fetch/search with required citations) so fact-checking is grounded.
+4. Long soak run at README scale (10M+ tokens); richer RAG over transcripts (and a use for the task vectors);
    multiple providers per swarm; push updates (SSE) instead of polling.
-6. Later: manage learnings shared across swarms (sharing across projects is intended); cap the swarm feedback
+5. Later: manage learnings shared across swarms (sharing across projects is intended); cap the swarm feedback
    injected into prompts.
 
 Decisions from the prompt review (2026-11-09):
@@ -298,7 +331,7 @@ Decisions from the prompt review (2026-11-09):
 - **State consistency**: PostgreSQL is the only source of record; Redis holds only expiring signals; the engine is
   restart-safe (BUSY agents reset, open tasks resumed).
 
-## 7. Current System State (0.4.1, tagged `v0.4.1`)
+## 7. Current System State (0.5)
 
 ### Run it
 ```bash
@@ -333,7 +366,8 @@ embedding model. API docs: http://127.0.0.1:8000/docs.
   (docs/AGENT-HOSTS.md).
 
 ### Code map (`app/`)
-`models.py` contract · `policy.py` / `routing.py` / `metrics.py` pure rules · `checks.py` deterministic criteria ·
+`models.py` contract · `policy.py` / `routing.py` / `metrics.py` pure rules (0.5: `AgentEvidence`,
+`swarm_evidence`, `routing_stats_v2`, `idle_delivery_agents` by load, `rework_target`) · `checks.py` deterministic criteria ·
 `llm.py` + `tools.py` native harness · `prompts.py` prompt hierarchy + parsers · `repo.py` data access ·
 `services.py` shared team/agent/prompt/accounting helpers · `engine.py` (`decide()` + loop) and `jobs.py` ·
 `main.py` + `api_helpers.py` API (incl. `/runner/*`) · `remote.py` runner protocol helpers · `bus.py` Decision Bus ·
@@ -362,12 +396,14 @@ agent-host relay, outside `app/`).
 - New fake-LLM scenario: add a field to `Scenario` in `tests/fakes/fake_llm.py`, read it in the job's `_answer_*`
   method, then `fake.configure({...})` in a test.
 
-### Known limitations (0.4)
+### Known limitations (0.5)
 - Native-harness agents can only edit workspace files; running code comes from the external harnesses (runner) and
   command checks. Automation scripts are recorded, not run.
 - Judges are LLMs: verdicts are good but not infallible; "tests pass" is only proven by a command check.
 - Search covers learnings and memories; tasks are embedded and indexed but nothing searches them yet. Right after
   the embedding model changes, items not re-embedded yet are found by recency until the embedder reaches them.
+- Work goes to the least-loaded capable agent and a failing harness's rework goes elsewhere, but evidence only
+  builds up once tasks finish: early in a swarm every agent looks equally healthy.
 - Connected agents use their own tools: an agent on an agent host is told to stay in its job folder but is not
   confined to it, and command checks for its jobs run on that machine as its owner.
 - Admin auth is off unless `DAASH_API_TOKEN` is set (the coordinator is published on 127.0.0.1 only by default).
@@ -418,3 +454,14 @@ agent-host relay, outside `app/`).
   - Tests: unit 779, integration 229, e2e 15.
   - Verified live, including a switch to bge-small and back.
   - Tagged `v0.4.1` with a GitHub release.
+- **2026-12-11 — 0.5 done**: self-organizing teams (docs/DESIGN-0.5.md).
+  - Work goes to the least-loaded capable delivery agent; every work prompt shows the team roster with each
+    agent's load, record and standing note; `leave_note` lets an agent tell its teammates what they should know.
+  - A harness with ≥ 5 outcomes and a success rate below 50% hands its rework to an idle agent of a different
+    harness, and an event says why.
+  - `agent_notes` table (one standing note per agent, last write wins); the board carries notes and evidence;
+    the roster card shows the note and a Record column.
+  - Embedder build fix: Hugging Face's 2026-11-21 config change broke the pinned transformers 4.57.6; the image
+    moves to `transformers==5.23.0` (native `gte`, verified offline bake/reload/embed).
+  - Tests: unit 797, integration 236, e2e 17.
+  - Tagged `v0.5` (GitHub release pending).

@@ -163,10 +163,12 @@ class ConnectedWork:
             self.pool, swarm, agent, team, query=f"{task.name}. {task.description}",
             embedder=self.embedder)
         messages = await self.messages.unread(agent.id)
+        roster, my_note = await self._awareness(swarm, team, agent)
         prompt = prompts.remote_work_prompt(
             task, task.criteria, task.feedback,
             await asyncio.to_thread(_listing, self.workspace(swarm)),
-            capabilities=agent.capabilities, messages=messages)
+            capabilities=agent.capabilities, messages=messages,
+            roster=roster, my_note=my_note)
         payload = self._remote_payload(swarm, task, system, prompt)
         payload.update({"connected_agent_id": ca.id, "protocol": "runner",
                         "runner_id": ca.runner_id, "relay": RELAYS.get(ca.kind, "openclaw-agent"),
@@ -223,9 +225,11 @@ class ConnectedWork:
         unread = await self.messages.unread(agent.id)
         listing = await asyncio.to_thread(_listing, ws)
         excerpts = await asyncio.to_thread(_excerpts, ws, task)
+        roster, my_note = await self._awareness(swarm, team, agent)
         text, carried = prompts.connected_work_prompt(
             system, task, task.criteria, task.feedback, listing, excerpts, unread,
-            job_id=job.id, capabilities=agent.capabilities)
+            job_id=job.id, capabilities=agent.capabilities,
+            roster=roster, my_note=my_note)
         await repo.merge_payload(job.id, {"prompt": text})
         try:
             progress = await connectors.start_work(ca, text, job.payload["context_id"],

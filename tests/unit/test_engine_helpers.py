@@ -127,11 +127,23 @@ def test_outcomes_and_stats_from_tasks():
              mk("c", "Done", deliverable={"model": "great"}),
              mk("d", "Done", complexity="simple", deliverable={}),           # no model recorded
              mk("e", "Review", complexity="simple", deliverable={"model": "fast"})]
-    assert outcomes_from_tasks(tasks) == [("fast", "simple", True), ("fast", "simple", False),
-                                          ("great", None, True)]
+    # no harness recorded (pre-0.5 rows): counts as the native harness
+    assert outcomes_from_tasks(tasks) == [("daash", "fast", "simple", True),
+                                          ("daash", "fast", "simple", False),
+                                          ("daash", "great", None, True)]
     stats = stats_from_tasks(tasks)
-    assert stats[("fast", "simple")] == (1, 2)
-    assert stats[("great", "moderate")] == (1, 1)
+    assert stats[("daash", "fast", "simple")] == (1, 2)
+    assert stats[("daash", "great", "moderate")] == (1, 1)
+
+
+def test_outcomes_record_the_agents_harness():
+    tasks = [mk("a", "Done", complexity="simple",
+                deliverable={"model": "fast", "harness": "openclaude"}),
+             mk("b", "Failed", complexity="simple",
+                deliverable={"model": "fast", "harness": "claude-code"})]
+    stats = stats_from_tasks(tasks)
+    assert stats[("openclaude", "fast", "simple")] == (1, 1)
+    assert stats[("claude-code", "fast", "simple")] == (0, 1)
 
 
 def test_escalate_model():

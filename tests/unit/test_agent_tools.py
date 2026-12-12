@@ -223,6 +223,76 @@ async def test_read_messages_oldest_first_then_marked_read():
     assert "second" in (await call(registry(w.ctx(w.d2)), "read_messages")).output
 
 
+# -- notes (docs/DESIGN-0.5.md section 4.2) ------------------------------------------------------------------
+
+async def test_leave_note_is_standing_and_last_write_wins():
+    w = World()
+    reg = registry(w.ctx())
+    out = await call(reg, "leave_note", note="The tests need a display.")
+    assert not out.error and "note saved" in out.output
+    (n,) = w.repos.notes.rows.values()
+    assert (n.agent_id, n.swarm_id, n.note) == ("a-d1", "s1", "The tests need a display.")
+    out = await call(reg, "leave_note", note="Tests now run headless.")
+    assert not out.error
+    notes = w.repos.notes.rows
+    assert len(notes) == 1 and notes["a-d1"].note == "Tests now run headless."
+    # another agent's note is its own
+    await call(registry(w.ctx(w.d2)), "leave_note", note="I cover the README.")
+    assert set(w.repos.notes.rows) == {"a-d1", "a-d2"}
+
+
+async def test_leave_note_validation():
+    w = World()
+    reg = registry(w.ctx())
+    assert (await call(reg, "leave_note", note="  ")).error
+    assert (await call(reg, "leave_note", note=3)).error
+    out = await call(reg, "leave_note", note="x" * (A.NOTE_MAX_CHARS + 1))
+    assert out.error and "limit is 1000" in out.output
+    # without a notes repository (pre-0.5 callers) the tool refuses cleanly
+    w.repos.notes = None
+    assert (await call(reg, "leave_note", note="hi")).error
+
+
+async def test_team_roster_shows_load_record_and_note():
+    from app.models import Task as T
+    w = World()
+    # Delivery-1 has a Done task with rework and a note; Delivery-2 is idle and noteless
+    done = w.task.model_copy(update={"status": "Done", "assigned_agent_id": "a-d1",
+                                     "attempts": 2, "done_at": w.task.created_at})
+    w.repos.tasks.by_id["t1"] = done
+    w.repos.tasks.by_id["t2"] = T(id="t2", swarm_id="s1", team_id="tm1", name="README",
+                                  status="Done", assigned_agent_id="a-d2", attempts=1,
+                                  created_at=done.created_at, updated_at=done.created_at)
+    await call(registry(w.ctx()), "leave_note", note="primes.py is mine")
+    text = (await call(registry(w.ctx(w.d2)), "team_roster")).output
+    assert "1 Done, 0 Failed, 1 rework" in text          # Delivery-1's record (t2 rework)
+    assert 'note: "primes.py is mine"' in text
+    d2_line = next(ln for ln in text.splitlines() if "Delivery-2" in ln)
+    assert "1 Done, 0 Failed, 0 rework" in d2_line and "note" not in d2_line
+    # judges never show a record
+    mj_line = next(ln for ln in text.splitlines() if ln.startswith("- Mission Judgement:"))
+    assert "Done" not in mj_line
+
+
+def test_teammates_block_in_work_prompts():
+    t = World().task
+    assert P.teammates_block(None, None) == ""
+    assert P.teammates_block("", None).startswith("\nYour teammates:\n(no teammates)")
+    block = P.teammates_block("- Delivery-2: Mission Delivery, agent type Codex; idle",
+                              "tests are headless")
+    assert "Your teammates:\n- Delivery-2: Mission Delivery, agent type Codex; idle\n" in block
+    assert 'Your note to them: "tests are headless"' in block
+    native = P.work_prompt(t, t.criteria, None, "", roster="- D2: idle", my_note="n")
+    remote = P.remote_work_prompt(t, t.criteria, None, "", roster="- D2: idle", my_note="n")
+    for p in (native, remote):
+        assert "Your teammates:\n- D2: idle" in p and 'Your note to them: "n"' in p
+        # the teammates section sits after the task block and before the final instructions
+        assert p.index("Acceptance criteria") < p.index("Your teammates:") \
+            < p.index("Before finishing")
+    # pre-0.5 callers carry no teammates section
+    assert "Your teammates" not in P.work_prompt(t, t.criteria, None, "")
+
+
 # -- prompts --------------------------------------------------------------------------------------------
 
 def msg(name, text, audience="direct", team=None):
@@ -257,7 +327,8 @@ def test_remote_prompt_names_the_daash_tools():
     assert P.DAASH_TOOLS_REMOTE in p
     assert "You have DAASH tools (MCP server `daash`): remember/recall for your persistent " \
            "memory, team_roster, send_message/read_messages to coordinate with your team, " \
-           "create_subtask, propose_team, vote_on_proposal. Use them." in p
+           "leave_note for what your teammates should know, create_subtask, propose_team, " \
+           "vote_on_proposal. Use them." in p
     assert "submit" not in p
     assert "DAASH tools" not in P.work_prompt(t, t.criteria, None, "")
 

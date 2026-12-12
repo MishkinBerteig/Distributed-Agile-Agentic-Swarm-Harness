@@ -40,10 +40,10 @@ from app.models import (
 from app.policy import transition as policy_transition
 from app.repo import (
     AgentRepo, CallRepo, ConfigRepo, ConnectedAgentRepo, EmbeddingRepo, EventRepo, FeedbackRepo,
-    LearningRepo,
+    LearningRepo, NoteRepo,
     ProposalRepo, RemoteJobRepo, RunnerRepo, SwarmRepo, TaskRepo, TeamRepo, VerdictRepo,
 )
-from app.routing import validate_config
+from app.routing import swarm_evidence, validate_config
 
 log = logging.getLogger(__name__)
 
@@ -403,12 +403,20 @@ async def get_board(swarm_id: str) -> dict:
     tasks = await TaskRepo(_p()).list(swarm_id=swarm_id)
     coordinator = next((a for a in agents if a.team_id is None
                         and a.role == "swarm_coordinator"), None)
+    # 0.5 (docs/DESIGN-0.5.md section 4.2): each delivery agent's standing note and the record
+    # the evidence builds (Done / Failed / rework), for the roster on the Agents page.
+    notes = {n.agent_id: n.note for n in await NoteRepo(_p()).list_for_swarm(swarm_id)}
+    evidence = swarm_evidence(agents, tasks)
     return {
         "swarm": _j(swarm),
         "coordinator": _j(coordinator) if coordinator else None,
         "teams": [{"team": _j(t),
                    "agents": _j([a for a in agents if a.team_id == t.id]),
-                   "tasks": _j([x for x in tasks if x.team_id == t.id])} for t in teams],
+                   "tasks": _j([x for x in tasks if x.team_id == t.id]),
+                   "notes": {a.id: notes[a.id] for a in agents if a.id in notes},
+                   "evidence": {a.id: {"done": e.done, "failed": e.failed, "reworks": e.reworks}
+                                for a in agents if (e := evidence.get(a.id))}}
+                  for t in teams],
     }
 
 

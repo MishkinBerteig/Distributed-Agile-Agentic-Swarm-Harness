@@ -177,6 +177,9 @@ services:
       E2E_COMPOSE_PROJECT: ${DAASH_E2E_PROJECT:-daash-e2e}
       E2E_FAKE_A2A_URL: http://fake-a2a:18789
       E2E_EMBEDDER_URL: http://embedder:8002
+      # 0.5 (docs/DESIGN-0.5.md section 7): the evidence-driven rework seeds routing outcomes
+      # straight into the database, so the test reaches the coordinator's PostgreSQL directly.
+      E2E_DATABASE_URL: postgresql://daash:daash@db:5432/daash
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
     depends_on:

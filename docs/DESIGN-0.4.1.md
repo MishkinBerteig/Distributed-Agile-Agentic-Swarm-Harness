@@ -20,12 +20,15 @@ A new container, `embedder` (image target `embedder`; `python -m app.embedder_ap
 published port). It is the only process that loads a model, so the model is in memory once, and the other images
 stay small (no PyTorch).
 
-- **Image.** `torch` (CPU wheels), `transformers==4.57.6`, `sentence-transformers==5.7.0`. transformers 5.x breaks
-  gte-base-en-v1.5's own model code (its rotary `position_ids` come out uninitialised), so it is pinned to 4.57. The
-  default model is saved with `SentenceTransformer.save` into `/opt/daash/embedding-models/<name>` at build time.
-  That folder holds the model's own code too (`modeling.py`, `configuration.py`), so loading it never contacts
-  Hugging Face. A trial showed 2 s to load it offline, about 950 MB of memory, and about 0.15 s to embed six short
-  texts on CPU.
+- **Image.** `torch` (CPU wheels), `transformers==5.23.0`, `sentence-transformers==5.7.0`. The
+  default model is saved with `SentenceTransformer.save` into `/opt/daash/embedding-models/<name>` at build time,
+  so loading it never contacts Hugging Face. A trial showed 2 s to load it offline, about 950 MB of memory, and
+  about 0.15 s to embed six short texts on CPU.
+  - History: the image first pinned `transformers==4.57.6`, because 5.x then broke gte-base-en-v1.5's own model
+    code (its rotary `position_ids` come out uninitialised). On 2026-11-21 Hugging Face replaced the model's
+    config with a native one (`model_type: gte`, no model code) that needs transformers 5.23+; 4.57 can no longer
+    load the hub revision, and the 5.x native `gte` handles the rotary position ids properly. The pin moved to
+    5.23.0 (the config's own declared version) on 2026-12-11.
 - **Other models** are downloaded from Hugging Face on first use into the volume `daash-models`
   (`/var/lib/daash/models`), so the service is also on the `frontend` network for egress. `HF_TOKEN` passes through
   for gated models.

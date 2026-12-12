@@ -832,7 +832,8 @@ SCOPE_RULE = ("Do only this task: change only the files it needs (its artifact a
 #: (docs/DESIGN-0.4.md section 4.2).
 DAASH_TOOLS_REMOTE = ("You have DAASH tools (MCP server `daash`): remember/recall for your "
                       "persistent memory, team_roster, send_message/read_messages to coordinate "
-                      "with your team, create_subtask, propose_team, vote_on_proposal. Use them.\n")
+                      "with your team, leave_note for what your teammates should know, "
+                      "create_subtask, propose_team, vote_on_proposal. Use them.\n")
 
 #: The one line naming the messaging tools under "Messages from your team" (section 3).
 MESSAGING_LINE = ('Message your team with send_message (to a teammate\'s name, "team" for every '
@@ -880,10 +881,23 @@ def coordinator_messages_block(messages: Iterable[Any]) -> str:
             + "\n".join(lines) + "\n\n")
 
 
+def teammates_block(roster: Optional[str], my_note: Optional[str]) -> str:
+    """The "Your teammates" section of every delivery work prompt (docs/DESIGN-0.5.md section
+    4.3): the same lines team_roster returns, plus the agent's own standing note. '' when
+    `roster` is None (callers that predate 0.5)."""
+    if roster is None:
+        return ""
+    s = "\nYour teammates:\n" + (roster.strip() or "(no teammates)") + "\n"
+    if my_note and my_note.strip():
+        s += f'Your note to them: "{_clip(my_note.strip(), 200)}"\n'
+    return s
+
+
 def work_prompt(task: Any, criteria: Iterable[Any], feedback: Optional[str],
                 workspace_listing: str, pending_proposals: Iterable[Any] = (),
                 capabilities: Optional[Iterable[str]] = None,
-                messages: Optional[Iterable[Any]] = None) -> str:
+                messages: Optional[Iterable[Any]] = None,
+                roster: Optional[str] = None, my_note: Optional[str] = None) -> str:
     s = ("Job: do this task. Produce the artifact in the shared workspace using your tools "
          "(write_file, append_file, read_file, list_files, delete_file). Work for real: write the actual "
          "content, never placeholders.\n" + SCOPE_RULE)
@@ -904,6 +918,7 @@ def work_prompt(task: Any, criteria: Iterable[Any], feedback: Optional[str],
             s += (f"- {_get(p, 'id', '')}: {_get(p, 'name', '')} - "
                   f"{_clip(_get(p, 'mission_statement', ''), 200)}\n")
     s += team_messages_block(messages)
+    s += teammates_block(roster, my_note)
     s += ("\nBefore finishing, re-read your files and self-check EVERY acceptance criterion one "
           "by one; fix what is red. Then call the submit tool with a short summary of what you "
           "did and how each criterion is met. Do not stop without calling submit.")
@@ -913,7 +928,8 @@ def work_prompt(task: Any, criteria: Iterable[Any], feedback: Optional[str],
 def remote_work_prompt(task: Any, criteria: Iterable[Any], feedback: Optional[str],
                        workspace_listing: str,
                        capabilities: Optional[Iterable[str]] = None,
-                       messages: Optional[Iterable[Any]] = None) -> str:
+                       messages: Optional[Iterable[Any]] = None,
+                       roster: Optional[str] = None, my_note: Optional[str] = None) -> str:
     """Prompt for an external agent CLI (docs/DESIGN-0.3.md 6.2). The CLI has its own tools and
     works on a private copy of the swarm workspace, so there is no submit tool: its final message
     is the summary. Since 0.4 it also has DAASH's tools over MCP (docs/DESIGN-0.4.md 4.2)."""
@@ -932,6 +948,7 @@ def remote_work_prompt(task: Any, criteria: Iterable[Any], feedback: Optional[st
         s += f"\nThe previous attempt was rejected. Fix every point:\n{feedback.strip()}\n"
     s += f"\nExisting workspace files:\n{workspace_listing.strip() or '(empty)'}\n"
     s += team_messages_block(messages)
+    s += teammates_block(roster, my_note)
     s += ("\nBefore finishing, re-read your files and check EVERY acceptance criterion one by "
           "one; fix what is not met. When finished, reply with a short summary of what you did "
           "and how each criterion is met.")
@@ -947,8 +964,9 @@ CONNECTED_PROMPT_MAX_BYTES = 60_000
 #: over in its reply (section 5.5).
 DAASH_TOOLS_CONNECTED = (
     "You have DAASH tools (MCP server `daash`): remember/recall for your persistent memory, "
-    "team_roster, send_message/read_messages to coordinate with your team, current_task, "
-    "create_subtask, propose_team, list_proposals and vote_on_proposal. Use them.\n")
+    "team_roster, send_message/read_messages to coordinate with your team, leave_note for what "
+    "your teammates should know, current_task, create_subtask, propose_team, list_proposals and "
+    "vote_on_proposal. Use them.\n")
 
 
 def connected_rules(job_id: str, file_tools: bool = True) -> str:
@@ -994,6 +1012,7 @@ def connected_work_prompt(system_prompt: str, task: Any, criteria: Iterable[Any]
                           messages: Optional[Iterable[Any]] = None, *, job_id: str,
                           capabilities: Optional[Iterable[str]] = None,
                           file_tools: bool = True,
+                          roster: Optional[str] = None, my_note: Optional[str] = None,
                           max_bytes: int = CONNECTED_PROMPT_MAX_BYTES) -> tuple[str, list[Any]]:
     """The one message a directly connected agent gets (docs/DESIGN-0.4.md sections 5.3, 5.5).
     A2A has no system channel, so it starts with the agent's composed system prompt; then the
@@ -1037,7 +1056,8 @@ def connected_work_prompt(system_prompt: str, task: Any, criteria: Iterable[Any]
               ms: Optional[list[Any]]) -> str:
         sys_part = f"{system.strip()}\n\n---\n\n" if system and system.strip() else ""
         return (sys_part + head + task_part + fb_part(fb) + listing_part(listing)
-                + excerpt_part(ex) + team_messages_block(ms) + tail)
+                + excerpt_part(ex) + team_messages_block(ms) + teammates_block(roster, my_note)
+                + tail)
 
     system = system_prompt or ""
     fb = (feedback or "").strip() or None

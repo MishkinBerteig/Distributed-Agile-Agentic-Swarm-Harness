@@ -32,9 +32,10 @@ from app.models import (Action, ActionKind, Agent, AgentRole, AgentState, CheckK
                         SwarmStatus, Task, TaskCreate,
                         TaskStatus, Team, TeamStatus)
 from app.repo import (AgentRepo, CallRepo, ConnectedAgentRepo, EventRepo, LearningRepo,
-                      MemoryRepo, MessageRepo, ProposalRepo, RemoteJobRepo, RunnerRepo, SwarmRepo,
-                      TaskRepo, TeamRepo, VerdictRepo)
-from app.routing import choose_model, ladder, routing_stats
+                      MemoryRepo, MessageRepo, NoteRepo, ProposalRepo, RemoteJobRepo, RunnerRepo,
+                      SwarmRepo, TaskRepo, TeamRepo, VerdictRepo)
+from app.routing import (MIN_SUCCESS_RATE, choose_model, ladder, routing_stats_v2,
+                         swarm_evidence)
 from app.tools import ToolError, ToolRegistry, safe_path, workspace_tools
 
 log = logging.getLogger("daash.jobs")
@@ -141,20 +142,24 @@ def dedupe_files(files: Iterable[str]) -> list[str]:
     return out
 
 
-def outcomes_from_tasks(tasks: Iterable[Task]) -> list[tuple[str, Optional[str], bool]]:
-    """(model, complexity, success) for Done/Failed tasks that recorded a model."""
+def outcomes_from_tasks(tasks: Iterable[Task]) -> list[tuple[str, str, Optional[str], bool]]:
+    """(harness, model, complexity, success) for Done/Failed tasks that recorded a model
+    (docs/DESIGN-0.5.md section 5). The harness is the agent's harness at record time;
+    tasks recorded before 0.5 (no `harness` in the deliverable) count as 'daash'."""
     out = []
     for t in tasks:
         if t.status not in (TaskStatus.DONE.value, TaskStatus.FAILED.value):
             continue
         model = (t.deliverable or {}).get("model")
         if model:
-            out.append((str(model), t.complexity, t.status == TaskStatus.DONE.value))
+            harness = (t.deliverable or {}).get("harness") or NATIVE_HARNESS
+            out.append((str(harness), str(model), t.complexity,
+                        t.status == TaskStatus.DONE.value))
     return out
 
 
 def stats_from_tasks(tasks: Iterable[Task]) -> dict:
-    return routing_stats(outcomes_from_tasks(tasks))
+    return routing_stats_v2(outcomes_from_tasks(tasks))
 
 
 def escalate_model(base: str, config, steps: int) -> str:
@@ -334,12 +339,13 @@ class Jobs(ConnectedWork):
         self.verdicts = VerdictRepo(pool)
         self.proposals = ProposalRepo(pool)
         self.messages = MessageRepo(pool)
+        self.notes = NoteRepo(pool)
         # the repositories DAASH's agent tools use (shared with the MCP server)
         self.repos = agent_tools.Repos(
             swarms=self.swarms, teams=self.teams, agents=self.agents, tasks=self.tasks,
             events=self.events, proposals=self.proposals, memories=MemoryRepo(pool),
             messages=self.messages, remote_jobs=RemoteJobRepo(pool),
-            connected=ConnectedAgentRepo(pool))
+            connected=ConnectedAgentRepo(pool), notes=self.notes)
         self._locks: dict[str, asyncio.Lock] = {}
         self._refs = RefCounts()
         # judge replies already paid for in a review that later failed (infra error)
@@ -921,7 +927,8 @@ class Jobs(ConnectedWork):
                 task = await self._classify(swarm, agent, team, task)
             all_tasks = await self.tasks.list(swarm_id=swarm.id)
             stats = stats_from_tasks(all_tasks)
-            model = choose_model(DELIVERY, cfg, task.complexity, task.attempts, stats)
+            model = choose_model(DELIVERY, cfg, task.complexity, task.attempts, stats,
+                                 harness=agent.harness)
             if agent.harness == CONNECTED_HARNESS:
                 # an existing agent elsewhere (docs/DESIGN-0.4.md section 5.5); it uses its own
                 # model, so `model` only matters if this attempt falls back to the built-in agent
@@ -934,7 +941,8 @@ class Jobs(ConnectedWork):
                 if await self._remote_work(swarm, team, agent, task, model):
                     return
                 # nobody picked the job up in time: run this attempt on the built-in harness
-                model = choose_model(DELIVERY, cfg, task.complexity, task.attempts, stats)
+                model = choose_model(DELIVERY, cfg, task.complexity, task.attempts, stats,
+                                     harness=NATIVE_HARNESS)
             await self._native_work(swarm, team, agent, task, model)
 
     async def _native_work(self, swarm: Swarm, team: Team, agent: Agent, task: Task,
@@ -961,9 +969,10 @@ class Jobs(ConnectedWork):
                 else models.harness_capabilities(NATIVE_HARNESS))
         # unread team messages go into the prompt and are marked read (docs/DESIGN-0.4.md s3)
         messages = await self.messages.take_unread(agent.id)
+        roster, my_note = await self._awareness(swarm, team, agent)
         user = prompts.work_prompt(task, task.criteria, task.feedback,
                                    workspace_listing(ws), pending, capabilities=caps,
-                                   messages=messages)
+                                   messages=messages, roster=roster, my_note=my_note)
         t0 = time.monotonic()
         try:
             loop = await self.llm.run_tool_loop(model, system, user, registry,
@@ -993,7 +1002,8 @@ class Jobs(ConnectedWork):
             summary = submitted.get("summary") or loop.terminal_output or ""
             await self.tasks.update(
                 task.id, status=TaskStatus.REVIEW.value,
-                deliverable={"summary": summary, "files": files, "model": model})
+                deliverable={"summary": summary, "files": files, "model": model,
+                             "harness": NATIVE_HARNESS})
             await self.events.add(
                 swarm.id, "submitted", team_id=team.id, task_id=task.id, actor=agent.id,
                 from_status=TaskStatus.IN_PROGRESS.value, to_status=TaskStatus.REVIEW.value,
@@ -1020,9 +1030,11 @@ class Jobs(ConnectedWork):
             self.pool, swarm, agent, team, query=f"{task.name}. {task.description}",
             embedder=self.embedder)
         messages = await self.messages.unread(agent.id)
+        roster, my_note = await self._awareness(swarm, team, agent)
         prompt = prompts.remote_work_prompt(task, task.criteria, task.feedback,
                                             workspace_listing(self.workspace(swarm)),
-                                            capabilities=agent.capabilities, messages=messages)
+                                            capabilities=agent.capabilities, messages=messages,
+                                            roster=roster, my_note=my_note)
         payload = self._remote_payload(swarm, task, system, prompt)
 
         def no_pickup(wait: int) -> str:
@@ -1190,7 +1202,7 @@ class Jobs(ConnectedWork):
                   "with a short summary.")
         feedback = f"Attempt {attempts} did not finish: {why} {ending}"
         deliverable = {"summary": _clip(final_text, 500), "files": dedupe_files(
-            registry.files_written), "model": model}
+            registry.files_written), "model": model, "harness": agent.harness}
         if verdict == "failed":
             await self.tasks.update(task.id, status=TaskStatus.FAILED.value, attempts=attempts,
                                     feedback=feedback, deliverable=deliverable)
@@ -1247,6 +1259,24 @@ class Jobs(ConnectedWork):
         return agent_tools.AgentContext(repos=self.repos, swarm=swarm, team=team, agent=agent,
                                         task=task, embedder=self.embedder, signal=self.signal,
                                         name_aliases=aliases, agent_labels=labels)
+
+    async def _awareness(self, swarm: Swarm, team: Team, agent: Agent
+                         ) -> tuple[Optional[str], Optional[str]]:
+        """(roster lines, the agent's own note) for its work prompt (docs/DESIGN-0.5.md
+        section 4.3). Both None when the team has no other delivery agent to be aware of
+        and the agent has no note — the prompt then carries no teammates section."""
+        agents = await self.agents.list(swarm.id, team.id)
+        tasks = await self.tasks.list(team_id=team.id)
+        evidence = swarm_evidence(agents, tasks)
+        notes = {n.agent_id: n.note for n in await self.notes.list_for_swarm(swarm.id)}
+        my_note = notes.get(agent.id)
+        others = [a for a in agents if a.id != agent.id and a.role == DELIVERY]
+        if not others and not my_note:
+            return None, None
+        roster = agent_tools.roster_text(team, agents, agent,
+                                         {t.id: t.name for t in tasks},
+                                         evidence=evidence, notes=notes)
+        return roster, my_note
 
     async def _settle(self, swarm: Swarm, team: Team, prop, n_voters: int) -> str:
         return await agent_tools.settle(self.proposals, prop, n_voters)
@@ -1448,25 +1478,40 @@ class Jobs(ConnectedWork):
                 await self._reassign_if_incapable(swarm, team, task)
 
     async def _reassign_if_incapable(self, swarm: Swarm, team: Team, task: Task) -> None:
-        """Rework: if the assigned agent lacks a required capability while a capable agent is
-        idle, hand the task over (docs/DESIGN-0.3.md section 11)."""
-        if not task.required_capabilities or not task.assigned_agent_id:
+        """Rework: hand the task to another team member when the evidence says the current one
+        is not succeeding — it lacks a required capability (docs/DESIGN-0.3.md section 11) or
+        its harness has a recorded success rate below the minimum (docs/DESIGN-0.5.md section
+        3.1). The task stays with the current agent otherwise."""
+        if not task.assigned_agent_id:
             return
         agents = await self.agents.list(swarm.id, team.id)
         current = next((a for a in agents if a.id == task.assigned_agent_id), None)
-        if current is None or not policy.lacks(current, task):
+        if current is None:
             return
         tasks = await self.tasks.list(team_id=team.id)
-        capable = [a for a in policy.idle_delivery_agents(agents, tasks)
-                   if not policy.lacks(a, task)]
-        if not capable:
+        if task.required_capabilities and policy.lacks(current, task):
+            capable = [a for a in policy.idle_delivery_agents(agents, tasks)
+                       if not policy.lacks(a, task)]
+            if not capable:
+                return
+            new = capable[0]
+            await self.tasks.update(task.id, assigned_agent_id=new.id)
+            await self.events.add(
+                swarm.id, "info", team_id=team.id, task_id=task.id, actor="engine",
+                detail=f"'{task.name}' needs {', '.join(task.required_capabilities)}, which "
+                       f"{current.name} lacks; it was reassigned to {new.name} for the rework.")
             return
-        new = capable[0]
+        all_tasks = await self.tasks.list(swarm_id=swarm.id)
+        stats = stats_from_tasks(all_tasks)
+        new = policy.rework_target(current, task, agents, tasks, harness_stats=stats)
+        if new is None:
+            return
         await self.tasks.update(task.id, assigned_agent_id=new.id)
         await self.events.add(
             swarm.id, "info", team_id=team.id, task_id=task.id, actor="engine",
-            detail=f"'{task.name}' needs {', '.join(task.required_capabilities)}, which "
-                   f"{current.name} lacks; it was reassigned to {new.name} for the rework.")
+            detail=f"{current.name}'s harness ({current.harness}) has been failing tasks "
+                   f"(success rate below {MIN_SUCCESS_RATE:.0%}); '{task.name}' was "
+                   f"reassigned to {new.name} for the rework.")
 
     async def _learn_from_failure(self, swarm: Swarm, team: Team, task: Task,
                                   feedback: str) -> None:

@@ -18,6 +18,7 @@ from typing import Any, Awaitable, Callable, Iterable, Optional
 from app import models, policy
 from app.checks import validate_check_spec
 from app.embeddings import Embedding, task_text
+from app.routing import swarm_evidence
 from app.models import (Agent, AgentRole, CheckKind, CriterionCreate, Swarm, Task, TaskCreate,
                         Team)
 from app.tools import Tool, ToolError, ToolRegistry, safe_path, workspace_tools
@@ -30,6 +31,7 @@ COORD = AgentRole.SWARM_COORDINATOR.value
 MESSAGE_MAX_CHARS = 4000        # one message (the agent_messages.text CHECK)
 MESSAGES_PER_ATTEMPT = 20       # sends per agent per task attempt (a team message counts once)
 MESSAGE_EVENT_CLIP = 200        # characters of a message shown in its `message` event
+NOTE_MAX_CHARS = 1000           # one standing note (the agent_notes.note CHECK)
 TEAM_RECIPIENT = "team"
 COORDINATOR_RECIPIENT = "coordinator"
 RESERVED_DIR = ".daash"         # DAASH's own folder in a swarm workspace (staging)
@@ -37,7 +39,7 @@ RESERVED_DIR = ".daash"         # DAASH's own folder in a swarm workspace (stagi
 #: Shared tools in the order they are offered (workspace tools come first when given).
 SHARED_TOOL_NAMES = ("create_subtask", "remember", "recall", "propose_team", "vote_on_proposal",
                      "list_proposals", "team_roster", "send_message", "read_messages",
-                     "current_task")
+                     "leave_note", "current_task")
 WORKSPACE_TOOL_NAMES = ("list_files", "read_file", "write_file", "append_file", "delete_file")
 #: Offered to the built-in agent only while a proposal of its team awaits its vote.
 VOTING_TOOL_NAMES = ("vote_on_proposal", "list_proposals")
@@ -78,15 +80,18 @@ class Repos:
     messages: Any
     remote_jobs: Any = None
     connected: Any = None
+    notes: Any = None
 
     @classmethod
     def from_pool(cls, pool: Any) -> "Repos":
         from app.repo import (AgentRepo, ConnectedAgentRepo, EventRepo, MemoryRepo, MessageRepo,
-                              ProposalRepo, RemoteJobRepo, SwarmRepo, TaskRepo, TeamRepo)
+                              NoteRepo, ProposalRepo, RemoteJobRepo, SwarmRepo, TaskRepo,
+                              TeamRepo)
         return cls(swarms=SwarmRepo(pool), teams=TeamRepo(pool), agents=AgentRepo(pool),
                    tasks=TaskRepo(pool), events=EventRepo(pool), proposals=ProposalRepo(pool),
                    memories=MemoryRepo(pool), messages=MessageRepo(pool),
-                   remote_jobs=RemoteJobRepo(pool), connected=ConnectedAgentRepo(pool))
+                   remote_jobs=RemoteJobRepo(pool), connected=ConnectedAgentRepo(pool),
+                   notes=NoteRepo(pool))
 
 
 @dataclass
@@ -230,9 +235,13 @@ _ROLE_ORDER = {AgentRole.MISSION_JUDGEMENT.value: 0, AgentRole.QUALITY_JUDGEMENT
 
 
 def roster_text(team: Team, agents: Iterable[Agent], me: Agent,
-                task_names: dict[str, str], labels: Optional[dict[str, str]] = None) -> str:
+                task_names: dict[str, str], labels: Optional[dict[str, str]] = None,
+                evidence: Optional[dict] = None,
+                notes: Optional[dict[str, str]] = None) -> str:
     """team_roster's reply: the team's agents with role, agent type, capabilities and state.
-    `labels` names connected agents' rows (agent id -> "Jane, connected over A2A")."""
+    `labels` names connected agents' rows (agent id -> "Jane, connected over A2A").
+    0.5 (docs/DESIGN-0.5.md section 4.1): with `evidence` (agent id -> AgentEvidence) and
+    `notes` (agent id -> note text), delivery agents also show their load and record."""
     lines = [f"Team '{team.name}'. Mission: {clip(team.mission_statement, 300)}"]
     for a in sorted(agents, key=lambda a: (_ROLE_ORDER.get(a.role, 9), a.name)):
         you = " (you)" if a.id == me.id else ""
@@ -242,7 +251,15 @@ def roster_text(team: Team, agents: Iterable[Agent], me: Agent,
         else:
             state = a.state
         kind = (labels or {}).get(a.id) or f"agent type {_harness_label(a.harness)}"
-        lines.append(f"- {a.name}{you}: {_role_title(a.role)}, {kind}, can {caps}; {state}")
+        line = f"- {a.name}{you}: {_role_title(a.role)}, {kind}, can {caps}; {state}"
+        if evidence is not None and a.role == DELIVERY:
+            e = evidence.get(a.id)
+            if e is not None:
+                line += f"; {e.record()}"
+            note = (notes or {}).get(a.id)
+            if note:
+                line += f'; note: "{clip(note, 200)}"'
+        lines.append(line)
     lines.append(f'Message a delivery agent by name with send_message, or "{TEAM_RECIPIENT}" '
                  f'(every other delivery agent) or "{COORDINATOR_RECIPIENT}" (the Swarm '
                  "Coordinator). The judges review your work; they do not read messages.")
@@ -433,8 +450,13 @@ def build_agent_tools(ctx: Optional[AgentContext], *, workspace: bool) -> list[T
     async def team_roster(args: dict) -> str:
         x = c()
         agents = await x.repos.agents.list(x.swarm.id, x.team.id)
-        names = {t.id: t.name for t in await x.repos.tasks.list(team_id=x.team.id)}
-        return roster_text(x.team, agents, x.agent, names, x.agent_labels)
+        tasks = await x.repos.tasks.list(team_id=x.team.id)
+        names = {t.id: t.name for t in tasks}
+        evidence = swarm_evidence(agents, tasks)
+        notes = ({n.agent_id: n.note for n in await x.repos.notes.list_for_swarm(x.swarm.id)}
+                 if x.repos.notes is not None else {})
+        return roster_text(x.team, agents, x.agent, names, x.agent_labels,
+                           evidence=evidence, notes=notes)
 
     async def send_message(args: dict) -> str:
         x = c()
@@ -468,6 +490,18 @@ def build_agent_tools(ctx: Optional[AgentContext], *, workspace: bool) -> list[T
     async def read_messages(args: dict) -> str:
         x = c()
         return format_messages(await x.repos.messages.take_unread(x.agent.id))
+
+    async def leave_note(args: dict) -> str:
+        x = c()
+        note = sarg(args, "note")
+        if len(note) > NOTE_MAX_CHARS:
+            raise ToolError(f"the note is {len(note)} characters long; the limit is "
+                            f"{NOTE_MAX_CHARS}")
+        if x.repos.notes is None:
+            raise ToolError("notes are not available in this job")
+        await x.repos.notes.set(x.agent.id, x.swarm.id, note)
+        return ("note saved; your teammates see it in team_roster and in your own next "
+                "prompts. Leave a new note to replace it.")
 
     async def current_task(args: dict) -> str:
         x = c()
@@ -505,6 +539,10 @@ def build_agent_tools(ctx: Optional[AgentContext], *, workspace: bool) -> list[T
                    "text": _S}, ["text"]), send_message),
         Tool("read_messages", "Read your unread team messages, oldest first; they are then "
              "marked read.", _obj({}), read_messages),
+        Tool("leave_note", "Leave a short note (at most 1000 characters) for your teammates: "
+             "what they should know about the work, the tooling or your part of it. It "
+             "replaces your previous note and appears in team_roster.",
+             _obj({"note": _S}, ["note"]), leave_note),
         Tool("current_task", "Show your current task: its artifact, acceptance criteria and "
              "the latest feedback from the judges.", _obj({}), current_task),
     ]

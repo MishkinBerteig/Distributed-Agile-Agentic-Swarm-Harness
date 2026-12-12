@@ -231,6 +231,9 @@ legend { font-weight: 600; font-size: 13px; padding: 0 4px; }
 label.inline input { width: auto; }
 .harness-mix .row > label { flex: 1 1 150px; }
 .harness-badge { background: var(--accent-soft); color: var(--accent); margin-left: 2px; }
+/* 0.5: the roster's standing note and routing evidence (TeamCard.jsx) */
+.note-chip { background: #fff7e0; color: #8a6d00; border: 1px solid #e8d9a0; margin-left: 2px; }
+.evidence-chip { background: var(--b-neutral); color: var(--c-neutral); font-family: var(--mono); font-weight: 400; }
 .s-queued { background: var(--b-pending); color: var(--c-pending); }
 .s-leased { background: var(--b-progress); color: var(--c-progress); }
 .s-completed { background: var(--b-done); color: var(--c-done); }

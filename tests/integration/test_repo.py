@@ -10,8 +10,8 @@ from app.embeddings import LocalEmbedder
 from app.models import (CheckKind, CriterionCreate, GlobalConfig, SwarmConfig, TaskCreate,
                         TaskStatus)
 from app.repo import (AgentRepo, CallRepo, ConfigRepo, EventRepo, FeedbackRepo, LearningRepo,
-                      MemoryRepo, ProposalRepo, SwarmRepo, TaskRepo, TeamRepo, VerdictRepo,
-                      load_snapshot)
+                      MemoryRepo, NoteRepo, ProposalRepo, SwarmRepo, TaskRepo, TeamRepo,
+                      VerdictRepo, load_snapshot)
 
 NOW = datetime.now(timezone.utc)
 LOCAL = LocalEmbedder()
@@ -262,6 +262,30 @@ async def test_memory_repo(pool, swarm, team, agent):
         "remember compost"
     assert len(await repo.search(agent.id, None, k=8)) == 3
     assert (await repo.list(other.id))[0].content == "not mine"
+
+
+async def test_note_repo(pool, swarm, team, agent):
+    """0.5 (docs/DESIGN-0.5.md section 4.2): one standing note per agent, last write wins."""
+    repo = NoteRepo(pool)
+    other = await AgentRepo(pool).create(swarm.id, team.id, "mission_delivery", "Delivery-2",
+                                         "fast")
+    assert await repo.get(agent.id) is None
+    n = await repo.set(agent.id, swarm.id, "first")
+    assert n.note == "first" and n.agent_id == agent.id and n.swarm_id == swarm.id
+    await repo.set(agent.id, swarm.id, "tests run headless")
+    assert (await repo.get(agent.id)).note == "tests run headless"
+    assert len(await repo.list_for_swarm(swarm.id)) == 1
+    await repo.set(other.id, swarm.id, "I cover the README")
+    assert {x.agent_id for x in await repo.list_for_swarm(swarm.id)} == {agent.id, other.id}
+    assert await repo.get(other.id) is not None and await repo.list_for_swarm("nope") == []
+    with pytest.raises(asyncpg.CheckViolationError):
+        await repo.set(agent.id, swarm.id, "x" * 1001)
+    with pytest.raises(asyncpg.ForeignKeyViolationError):
+        await repo.set("ghost", swarm.id, "no such agent")
+    # the note dies with its agent
+    await pool.execute("DELETE FROM agents WHERE id = $1", other.id)
+    assert await repo.get(other.id) is None
+    assert {x.agent_id for x in await repo.list_for_swarm(swarm.id)} == {agent.id}
 
 
 # -- proposals / feedback ---------------------------------------------------------------------

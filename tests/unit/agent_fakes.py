@@ -9,8 +9,8 @@ from typing import Any, Iterable, Optional
 
 from app import models
 from app.agent_tools import AgentContext, Repos
-from app.models import (Agent, AgentMessage, ConnectedAgent, Memory, RemoteJob, Swarm, Task,
-                        TaskEvent, Team, TeamProposal)
+from app.models import (Agent, AgentMessage, AgentNote, ConnectedAgent, Memory, RemoteJob,
+                        Swarm, Task, TaskEvent, Team, TeamProposal)
 
 T0 = datetime(2026, 11, 11, 9, 0, tzinfo=timezone.utc)
 
@@ -224,6 +224,24 @@ class FakeMessages:
                     and m.task_id == task_id and m.attempt == attempt})
 
 
+class FakeNotes:
+    """One standing note per agent (docs/DESIGN-0.5.md section 4.2); last write wins."""
+
+    def __init__(self) -> None:
+        self.rows: dict[str, AgentNote] = {}
+
+    async def set(self, agent_id, swarm_id, note) -> AgentNote:
+        n = AgentNote(agent_id=agent_id, swarm_id=swarm_id, note=note, updated_at=CLOCK())
+        self.rows[agent_id] = n
+        return n
+
+    async def get(self, agent_id) -> Optional[AgentNote]:
+        return self.rows.get(agent_id)
+
+    async def list_for_swarm(self, swarm_id) -> list[AgentNote]:
+        return [n for n in self.rows.values() if n.swarm_id == swarm_id]
+
+
 class FakeRemoteJobs:
     def __init__(self, *jobs: RemoteJob) -> None:
         self.by_id = {j.id: j for j in jobs}
@@ -295,7 +313,7 @@ class World:
                            tasks=FakeTasks(self.task), events=FakeEvents(),
                            proposals=FakeProposals(), memories=FakeMemories(),
                            messages=FakeMessages(agents, teams), remote_jobs=FakeRemoteJobs(),
-                           connected=FakeConnected())
+                           connected=FakeConnected(), notes=FakeNotes())
 
     def ctx(self, agent: Optional[Agent] = None, **kw: Any) -> AgentContext:
         return AgentContext(repos=self.repos, swarm=self.swarm, team=self.team,

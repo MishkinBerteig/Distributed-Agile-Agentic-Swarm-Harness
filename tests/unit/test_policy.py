@@ -475,3 +475,113 @@ def test_idle_delivery_agents_least_recently_active_first():
     a2 = a2.model_copy(update={"name": "Delivery-2", "last_active_at": T0})
     a3 = a3.model_copy(update={"name": "Delivery-3", "last_active_at": None})
     assert [a.id for a in policy.idle_delivery_agents([a1, a2, a3], [])] == ["a3", "a2", "a1"]
+
+
+# --- 0.5 evidence-aware assignment (docs/DESIGN-0.5.md section 3) ------------------
+
+def ev(agent_id, harness="daash", **kw):
+    from app.routing import AgentEvidence
+    return AgentEvidence(agent_id=agent_id, harness=harness, **kw)
+
+
+def test_idle_delivery_agents_without_evidence_is_the_old_rotation():
+    a1 = mk_agent("a1").model_copy(update={"last_active_at": T0 + timedelta(minutes=1)})
+    a2 = mk_agent("a2").model_copy(update={"last_active_at": T0})
+    assert [a.id for a in policy.idle_delivery_agents([a1, a2], [], evidence={"a1": ev("a1")})
+            ] == ["a2", "a1"]
+
+
+def test_idle_delivery_agents_load_first():
+    # Without evidence the order is the 0.4.1 rotation. With evidence, an agent that
+    # owns an In-Progress/Review task is excluded even when its state still reads idle
+    # (between jobs), and load orders the rest.
+    a1 = mk_agent("a1").model_copy(update={"last_active_at": T0 + timedelta(minutes=1)})
+    a2 = mk_agent("a2").model_copy(update={"last_active_at": T0 + timedelta(minutes=5)})
+    a3 = mk_agent("a3").model_copy(update={"last_active_at": None})
+    tasks = [mk_task("t1", "In-Progress", assigned_agent_id="a1")]
+    # rotation: never-active a3 first, then the least recently active of the rest
+    assert [a.id for a in policy.idle_delivery_agents([a1, a2, a3], tasks)] == ["a3", "a2"]
+    # a1 owns the task and is marked busy in the evidence: excluded, order unchanged
+    evidence = {"a1": ev("a1", busy=True), "a2": ev("a2"), "a3": ev("a3")}
+    assert [a.id for a in policy.idle_delivery_agents([a1, a2, a3], tasks,
+                                                      evidence=evidence)] == ["a3", "a2"]
+    # an IDLE-state agent whose task sits in Review is excluded by its evidence, not by
+    # busy_ids alone; the free agents keep the rotation order
+    tasks2 = [mk_task("t1", "Review", assigned_agent_id="a2")]
+    evidence2 = {"a2": ev("a2", busy=True)}
+    assert [a.id for a in policy.idle_delivery_agents([a1, a2, a3], tasks2,
+                                                      evidence=evidence2)] == ["a3", "a1"]
+
+
+def test_idle_delivery_agents_learned_harness_weakness():
+    a1 = mk_agent("a1").model_copy(update={"harness": "claude-code"})
+    a2 = mk_agent("a2")
+    # 5 outcomes on claude-code, 2 successes: below the 0.5 minimum
+    stats = {("claude-code", "fast", "moderate"): (2, 5), ("daash", "fast", "moderate"): (5, 5)}
+    order = policy.idle_delivery_agents([a1, a2], [], harness_stats=stats)
+    assert [a.id for a in order] == ["a2", "a1"]
+    # not enough samples: no weakness penalty (rotation decides)
+    stats2 = {("claude-code", "fast", "moderate"): (1, 3)}
+    order = policy.idle_delivery_agents([a1, a2], [], harness_stats=stats2)
+    assert [a.id for a in order] == ["a1", "a2"]
+
+
+def test_idle_delivery_agents_load_beats_weakness():
+    a1 = mk_agent("a1").model_copy(update={"harness": "claude-code"})
+    a2 = mk_agent("a2")
+    stats = {("claude-code", "fast", "moderate"): (1, 6)}   # a1's harness is failing
+    # both idle, equal evidence: the weak harness goes last even though a1 was active
+    # most recently
+    a1r = a1.model_copy(update={"last_active_at": T0 + timedelta(minutes=9)})
+    a2r = a2.model_copy(update={"last_active_at": T0 + timedelta(minutes=1)})
+    order = policy.idle_delivery_agents([a1r, a2r], [], harness_stats=stats)
+    assert [a.id for a in order] == ["a2", "a1"]
+    # load beats weakness: a2 is healthy but its task sits in Review (evidence busy);
+    # a1 is weak but fully free — a1 goes first even though a2 was active more recently
+    tasks = [mk_task("t1", "Review", assigned_agent_id="a2")]
+    a1r = a1.model_copy(update={"last_active_at": T0 + timedelta(minutes=1)})
+    a2r = a2.model_copy(update={"last_active_at": T0 + timedelta(minutes=5)})
+    evidence = {"a1": ev("a1", "claude-code"), "a2": ev("a2", busy=True)}
+    order = policy.idle_delivery_agents([a1r, a2r], tasks, evidence=evidence,
+                                        harness_stats=stats)
+    assert [a.id for a in order] == ["a1"]
+
+
+def test_rework_target_switches_on_harness_evidence():
+    cur = mk_agent("a1").model_copy(update={"harness": "claude-code"})
+    other = mk_agent("a2")
+    task = mk_task("t", "In-Progress", assigned_agent_id="a1")
+    stats = {("claude-code", "fast", "moderate"): (1, 6)}
+    assert policy.rework_target(cur, task, [cur, other], [task],
+                                harness_stats=stats).id == "a2"
+    # healthy harness: keep the current agent
+    stats_ok = {("claude-code", "fast", "moderate"): (5, 6)}
+    assert policy.rework_target(cur, task, [cur, other], [task], harness_stats=stats_ok) is None
+    # no stats at all: never switch on evidence
+    assert policy.rework_target(cur, task, [cur, other], [task]) is None
+    # few samples: no switch
+    stats_few = {("claude-code", "fast", "moderate"): (1, 3)}
+    assert policy.rework_target(cur, task, [cur, other], [task], harness_stats=stats_few) is None
+
+
+def test_rework_target_respects_capabilities_and_busy():
+    cur = mk_agent("a1").model_copy(update={"harness": "claude-code"})
+    other = mk_agent("a2").model_copy(update={"capabilities": ["edit_files"]})
+    busy = mk_agent("a3").model_copy(update={"harness": "openclaude"})
+    task = mk_task("t", "In-Progress", assigned_agent_id="a1",
+                   required_capabilities=["run_code"])
+    tasks = [mk_task("x", "In-Progress", assigned_agent_id="a3")]
+    stats = {("claude-code", "fast", "moderate"): (1, 6)}
+    # neither a2 (no run_code) nor a3 (busy) may take it
+    assert policy.rework_target(cur, task, [cur, other, busy], tasks,
+                                harness_stats=stats) is None
+
+
+def test_handover_target_uses_the_new_order():
+    a1 = mk_agent("a1").model_copy(update={"harness": "claude-code",
+                                           "last_active_at": T0 + timedelta(minutes=9)})
+    a2 = mk_agent("a2").model_copy(update={"last_active_at": T0 + timedelta(minutes=1)})
+    cur = mk_agent("cur").model_copy(update={"last_active_at": T0})
+    task = mk_task("t", "In-Progress", assigned_agent_id="cur")
+    # equal evidence: the least recently active idle agent (a2) goes first
+    assert policy.handover_target(cur, task, [cur, a1, a2], [task]).id == "a2"

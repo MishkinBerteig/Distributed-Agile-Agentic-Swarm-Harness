@@ -153,6 +153,79 @@ def test_routing_stats_empty_and_generator():
     assert routing.routing_stats(x for x in [("m", "simple", True)]) == {("m", "simple"): (1, 1)}
 
 
+# --- 0.5: harness-aware stats and choose_model (docs/DESIGN-0.5.md section 5) ----
+
+def test_routing_stats_v2():
+    s = routing.routing_stats_v2([("daash", "fast", "simple", True),
+                                  ("daash", "fast", "simple", False),
+                                  ("openclaude", "fast", None, True),
+                                  ("openclaude", "fast", "moderate", False)])
+    assert s == {("daash", "fast", "simple"): (1, 2), ("openclaude", "fast", "moderate"): (1, 2)}
+    assert routing.routing_stats_v2([]) == {}
+
+
+def test_choose_model_harness_aware_bump():
+    c = cfg()
+    # "fast" fails on claude-code (1/6) but succeeds on daash (6/6)
+    stats = {("claude-code", "fast", "moderate"): (1, 6), ("daash", "fast", "moderate"): (6, 6)}
+    assert routing.choose_model("mission_delivery", c, "moderate", 0, stats,
+                                harness="claude-code") == "great"
+    assert routing.choose_model("mission_delivery", c, "moderate", 0, stats,
+                                harness="daash") == "fast"
+    # no harness given: every harness's outcomes count together (1+6 of 12 = 58% -> no bump)
+    assert routing.choose_model("mission_delivery", c, "moderate", 0, stats) == "fast"
+
+
+def test_choose_model_v2_stats_without_harness_falls_back_to_old_keys():
+    c = cfg()
+    # 3-tuple keys but no harness: the lookup by (model, complexity) finds nothing, no bump
+    stats = {("daash", "fast", "moderate"): (0, 9)}
+    assert routing.choose_model("mission_delivery", c, "moderate", 0, stats) == "fast"
+
+
+def test_harness_rates():
+    stats = {("a", "m1", "moderate"): (2, 5), ("a", "m2", "simple"): (1, 1),
+             ("b", "m1", "moderate"): (9, 9)}
+    rate, n = routing.harness_rates(stats, "a")
+    assert (rate, n) == (0.5, 6)
+    assert routing.harness_rates(stats, "b") == (1.0, 9)
+    assert routing.harness_rates(stats, "c") is None          # no outcomes
+    assert routing.harness_rates(stats, "b2") is None         # below MIN_STATS_SAMPLES
+
+
+def test_swarm_evidence_counts_done_failed_reworks_and_busy():
+    from datetime import datetime, timezone
+    from app.models import Agent
+
+    def ag(id, harness="daash", last=None):
+        return Agent(id=id, swarm_id="s", team_id="tm", role="mission_delivery", name=id,
+                     model="fast", harness=harness, created_at=datetime.now(timezone.utc),
+                     last_active_at=last)
+
+    def task(id, status, assigned, attempts=1):
+        from app.models import Task
+        now = datetime.now(timezone.utc)
+        return Task(id=id, swarm_id="s", team_id="tm", name=id, status=status,
+                    assigned_agent_id=assigned, attempts=attempts, created_at=now,
+                    updated_at=now)
+
+    agents = [ag("a1"), ag("a2", "openclaude"), ag("j", "daash")]
+    agents[2] = Agent(id="j", swarm_id="s", team_id="tm", role="mission_judgement", name="J",
+                      model="great", created_at=agents[2].created_at)
+    tasks = [task("t1", "Done", "a1"), task("t2", "Done", "a1", attempts=3),
+             task("t3", "Failed", "a1"), task("t4", "In-Progress", "a2"),
+             task("t5", "Review", "a2"), task("t6", "Done", None),
+             task("t7", "Done", "ghost")]
+    ev = routing.swarm_evidence(agents, tasks)
+    assert set(ev) == {"a1", "a2"}                      # judges and unassigned are excluded
+    a1 = ev["a1"]
+    assert (a1.harness, a1.done, a1.failed, a1.reworks, a1.busy) == ("daash", 2, 1, 1, False)
+    assert a1.record() == "2 Done, 1 Failed, 1 rework"
+    a2 = ev["a2"]
+    assert (a2.harness, a2.done, a2.failed, a2.busy) == ("openclaude", 0, 0, True)
+    assert a2.record() == "0 Done, 0 Failed, 0 rework"
+
+
 # --- validate_config ---------------------------------------------------------
 
 def test_validate_default_ok():

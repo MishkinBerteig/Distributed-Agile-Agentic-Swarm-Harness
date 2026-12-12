@@ -26,11 +26,14 @@ def test_examples_are_rendered_from_the_live_prompt_code():
     # the exact current wording, not a copy that could drift
     assert P.SCOPE_RULE.strip() in page
     assert P.work_prompt(H.TASK, H.TASK.criteria, None, "", (), capabilities=H.NATIVE,
-                         messages=H.MESSAGES) in page
+                         messages=H.MESSAGES, roster=H.ROSTER, my_note=H.MY_NOTE) in page
     assert P.remote_work_prompt(H.TASK, H.TASK.criteria, None, "", capabilities=H.CLI,
-                                messages=H.MESSAGES) in page
+                                messages=H.MESSAGES, roster=H.ROSTER, my_note=H.MY_NOTE) in page
     # 0.4: team messages, DAASH tools over MCP, coordinator messages in the vision review
     assert "Messages from your team (now marked read):" in page
+    # 0.5: the teammates block with each agent's record, note and the agent's own note
+    assert "Your teammates:\n" + H.ROSTER in page
+    assert f'Your note to them: "{H.MY_NOTE}"' in page
     assert P.DAASH_TOOLS_REMOTE.strip() in page
     assert "Messages the teams sent to you, the Swarm Coordinator" in page
     assert "cannot read or write memory yet" not in page and "tools yet" not in page
@@ -60,9 +63,9 @@ def test_tools_table_lists_every_tool():
     for name in ("list_files", "read_file", "write_file", "append_file", "delete_file",
                  "create_subtask", "remember", "recall", "propose_team", "vote_on_proposal",
                  "submit", "list_proposals", "team_roster", "send_message", "read_messages",
-                 "current_task"):
+                 "leave_note", "current_task"):
         assert f"<code>{name}</code>" in page
-    for anchor in ("mcp", "messages"):
+    for anchor in ("mcp", "messages", "notes"):
         assert f'id="{anchor}"' in page
 
 

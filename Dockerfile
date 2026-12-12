@@ -47,12 +47,14 @@ CMD ["python", "-m", "pytest", "tests/unit", "-q"]
 
 # Embedder service (docs/DESIGN-0.4.1.md section 2): runtime deps plus PyTorch (CPU wheels),
 # transformers and sentence-transformers, and the built-in embedding model saved as a plain
-# folder that loads with no network. transformers stays on 4.57: 5.x breaks gte-base-en-v1.5's
-# own model code (its rotary position ids come out uninitialised).
+# folder that loads with no network. transformers is on 5.x: the hub dropped gte-base-en-v1.5's
+# own code and its config.json now needs a native `gte` (transformers 5.23+); 4.57 cannot load
+# the current hub revision. The old 4.57 pin (gte's own code had uninitialised rotary position
+# ids) is moot: there is no own code left to break.
 FROM base AS embedder-deps
 
 RUN pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu "torch==2.15.0" \
-    && pip install --no-cache-dir "transformers==4.57.6" "sentence-transformers==5.7.0"
+    && pip install --no-cache-dir "transformers==5.23.0" "sentence-transformers==5.7.0"
 
 ARG DAASH_EMBEDDING_MODEL=Alibaba-NLP/gte-base-en-v1.5
 COPY scripts/bake-embedding-model.py /opt/daash/scripts/bake-embedding-model.py

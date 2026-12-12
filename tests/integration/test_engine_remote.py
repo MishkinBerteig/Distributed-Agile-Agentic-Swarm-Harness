@@ -338,7 +338,8 @@ async def test_no_runner_falls_back_to_the_native_harness(h, api, fake, pool):
     (job,) = await jobs_of(pool, task.id)
     assert job.status == "abandoned"
     t = await h.tasks.get(task.id)
-    assert "harness" not in t.deliverable and t.deliverable["files"] == [task.artifact]
+    assert t.deliverable["harness"] == "daash"   # the fallback ran on the built-in harness (0.5)
+    assert t.deliverable["files"] == [task.artifact]
     infos = [e for e in await h.event_list("info") if "built-in harness" in e.detail]
     assert infos and "Delivery-1" in infos[0].detail and "'fake'" in infos[0].detail
     assert fake.calls_for("work")                                  # the native loop ran

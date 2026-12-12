@@ -166,7 +166,6 @@ async def column_type(url: str, table: str, column: str) -> str:
 async def test_0_4_1_embeddings_schema_is_one_reversible_migration(scratch_db):
     """0.4.1 (docs/DESIGN-0.4.1.md section 4): untyped vectors with the model and the text, the old
     word-hash vectors cleared with their text kept, and embedding_status."""
-    assert script_head() == "f0a3c0d0e007"
     run_alembic(scratch_db, "f0a3c0d0e006")
     old_vec = "[" + ",".join(["0.1"] * 768) + "]"
     conn = await asyncpg.connect(scratch_db)
@@ -212,5 +211,40 @@ async def test_0_4_1_embeddings_schema_is_one_reversible_migration(scratch_db):
     assert "embedding_status" not in await tables(scratch_db)
     assert await column_type(scratch_db, "memories", "embedding") == "vector(768)"
     assert "embedding_model" not in await columns(scratch_db, "memories")
-    run_alembic(scratch_db)
+    run_alembic(scratch_db, "f0a3c0d0e007")
     assert await version(scratch_db) == "f0a3c0d0e007"
+
+
+async def test_0_5_notes_schema_is_one_reversible_migration(scratch_db):
+    """0.5 (docs/DESIGN-0.5.md section 4.2): one standing note per agent, last write wins, and
+    the note dies with its agent and swarm."""
+    assert script_head() == "f0a3c0d0e008"
+    run_alembic(scratch_db)
+    assert "agent_notes" in await tables(scratch_db)
+    assert await columns(scratch_db, "agent_notes") == {"agent_id", "swarm_id", "note",
+                                                        "updated_at"}
+    conn = await asyncpg.connect(scratch_db)
+    try:
+        await conn.execute("INSERT INTO swarms (id, name, vision_statement) "
+                           "VALUES ('s', 'S', 'v')")
+        await conn.execute("INSERT INTO teams (id, swarm_id, name) VALUES ('t', 's', 'T')")
+        await conn.execute("INSERT INTO agents (id, swarm_id, team_id, role, name, model) "
+                           "VALUES ('a', 's', 't', 'mission_delivery', 'D', 'fast')")
+        await conn.execute("INSERT INTO agent_notes (agent_id, swarm_id, note) "
+                           "VALUES ('a', 's', 'first')")
+        await conn.execute("INSERT INTO agent_notes (agent_id, swarm_id, note) "
+                           "VALUES ('a', 's', 'second') ON CONFLICT (agent_id) DO UPDATE "
+                           "SET note = excluded.note, updated_at = now()")
+        assert await conn.fetchval("SELECT note FROM agent_notes WHERE agent_id = 'a'") == \
+            "second"
+        with pytest.raises(asyncpg.CheckViolationError):          # note length check
+            await conn.execute("INSERT INTO agent_notes (agent_id, swarm_id, note) "
+                               "VALUES ('a', 's', $1)", "x" * 1001)
+        await conn.execute("DELETE FROM agents WHERE id = 'a'")   # cascades to the note
+        assert await conn.fetchval("SELECT count(*) FROM agent_notes") == 0
+    finally:
+        await conn.close()
+    alembic_downgrade(scratch_db, "f0a3c0d0e007")
+    assert "agent_notes" not in await tables(scratch_db)
+    run_alembic(scratch_db)
+    assert await version(scratch_db) == "f0a3c0d0e008"

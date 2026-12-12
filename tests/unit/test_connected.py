@@ -151,12 +151,15 @@ def test_prompt_order_and_rules():
     text, carried = prompts.connected_work_prompt(
         "# Vision\nPrimes.", t, t.criteria, "Fix the README.", "a.md (3 bytes)",
         {"a.md": "old"}, [SimpleNamespace(from_name="Delivery-2", audience="direct", text="hi")],
-        job_id="job-42", capabilities=["edit_files"])
+        job_id="job-42", capabilities=["edit_files"],
+        roster="- Delivery-2: Mission Delivery; idle", my_note="tests are headless")
     assert text.startswith("# Vision\nPrimes.\n\n---\n\nJob: do this task for DAASH")
     order = [text.index(s) for s in ("Job:", f"Task {t.id}", "Acceptance criteria",
                                      "previous attempt was rejected", "Existing workspace files",
                                      "Current content of this task's files",
-                                     "Messages from your team", "Your DAASH job id: job-42",
+                                     "Messages from your team", "Your teammates:",
+                                     'Your note to them: "tests are headless"',
+                                     "Your DAASH job id: job-42",
                                      "pass job=job-42", "Finish with a short summary")]
     assert order == sorted(order)
     assert len(carried) == 1

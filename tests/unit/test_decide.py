@@ -165,6 +165,18 @@ def test_one_ready_task_two_agents_commits_once():
     assert [a.task_id for a in out if a.kind == K.COMMIT_TASK] == ["a"]
 
 
+def test_commit_prefers_the_least_loaded_agent_0_5():
+    # d1 was active most recently, d2 never: 0.5 evidence puts the never-active agent
+    # first (docs/DESIGN-0.5.md section 3). d9 holds the In-Progress task.
+    d1 = agent("d1").model_copy(update={"last_active_at": NOW - timedelta(minutes=1)})
+    d2 = agent("d2")
+    tasks = [task("w", "In-Progress", assigned_agent_id="d9"),
+             task("t1", "Ready", priority=1)]
+    out = decide(snap(tasks, agents=[d1, d2, agent("d9", state="busy")]))
+    commits = [(a.task_id, a.agent_id) for a in out if a.kind == K.COMMIT_TASK]
+    assert commits == [("t1", "d2")]
+
+
 def test_commit_blocked_by_p90_overdue_task():
     tasks = [task("w", "In-Progress", assigned_agent_id="d9",
                   committed_at=NOW - timedelta(minutes=30)),

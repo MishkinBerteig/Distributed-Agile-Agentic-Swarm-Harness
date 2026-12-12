@@ -26,6 +26,7 @@ from app.llm import LLMError
 from app.models import (Action, ActionKind, AgentRole, MAX_VISION_REVIEWS, Swarm, SwarmSnapshot, SwarmStatus, Task,
                         TaskStatus, TeamStatus)
 from app.repo import AgentRepo, EventRepo, SwarmRepo, load_snapshot
+from app.routing import swarm_evidence
 from app import services
 
 log = logging.getLogger("daash.engine")
@@ -131,8 +132,11 @@ def decide(snap: SwarmSnapshot) -> list[Action]:
                             agent_id=t.assigned_agent_id))
 
         # One commit per idle delivery agent per tick, never the same task twice.
+        # 0.5 (docs/DESIGN-0.5.md section 3): best-fit order — load first, then learned
+        # harness weakness, then the 0.4.1 rotation.
         committed: set[str] = set()
-        for agent in policy.idle_delivery_agents(agents, tasks):
+        evidence = swarm_evidence(agents, tasks)
+        for agent in policy.idle_delivery_agents(agents, tasks, evidence=evidence):
             pool = policy.pool_for_agent(agent, [t for t in tasks if t.id not in committed],
                                          agents)
             cand = policy.next_ready_task(pool)

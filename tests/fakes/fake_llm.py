@@ -70,6 +70,8 @@ class Scenario:
     work_propose_team: str = ""          # one-shot: the next work reply also calls propose_team
     work_remember: bool = False          # the work reply also calls remember
     work_message: str = ""               # the work reply also sends this text to "team" (0.4)
+    work_leave_note: str = ""            # the work reply also calls leave_note with this text
+                                         # (0.5, docs/DESIGN-0.5.md section 4.2)
     reject_names_containing: str = ""    # prioritize rejects candidates whose name has this
     vision_gaps_first: int = 0           # first N vision reviews answer "gaps" for the first team
     plan_needs: str = ""                 # capability ("run_code") put in "needs" of planned tasks
@@ -507,6 +509,8 @@ class FakeLLM:
                     calls.append(("remember", {"content": "The fake agent remembers this task."}))
                 if s.work_message:
                     calls.append(("send_message", {"to": "team", "text": s.work_message}))
+                if s.work_leave_note:
+                    calls.append(("leave_note", {"note": s.work_leave_note}))
                 if s.work_propose_team and not self._proposed_once:
                     self._proposed_once = True
                     calls.append(("propose_team", {

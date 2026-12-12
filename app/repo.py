@@ -18,10 +18,11 @@ from pydantic import ValidationError
 
 from app.embeddings import EMBEDDED_TABLES, Embedding, index_name, sql_literal, task_text
 from app.models import (
-    CONNECTED_HARNESS, Agent, AgentCall, AgentMessage, AcceptanceCriterion, ConnectedAgent,
-    EmbeddingSetting, Feedback, GlobalConfig, Learning, Memory, RemoteJob, Runner, Swarm, SwarmConfig,
-    SwarmSnapshot, Task, TaskCreate, TaskEvent, Team, TeamProposal, Verdict, harness_capabilities,
-    normalize_capabilities, required_capabilities, with_command_capability,
+    CONNECTED_HARNESS, Agent, AgentCall, AgentMessage, AgentNote, AcceptanceCriterion,
+    ConnectedAgent, EmbeddingSetting, Feedback, GlobalConfig, Learning, Memory, RemoteJob,
+    Runner, Swarm, SwarmConfig, SwarmSnapshot, Task, TaskCreate, TaskEvent, Team, TeamProposal,
+    Verdict, harness_capabilities, normalize_capabilities, required_capabilities,
+    with_command_capability,
 )
 
 
@@ -1057,6 +1058,35 @@ class MessageRepo(_Repo):
             f"WHERE m.swarm_id = $1 ORDER BY m.created_at DESC, m.id LIMIT $2",
             swarm_id, int(limit))
         return [_to(AgentMessage, r) for r in rows]
+
+
+# ---------------------------------------------------------------------------
+# Agent notes (docs/DESIGN-0.5.md section 4.2)
+# ---------------------------------------------------------------------------
+
+NOTE_COLS = "agent_id, swarm_id, note, updated_at"
+
+
+class NoteRepo(_Repo):
+    async def set(self, agent_id: str, swarm_id: str, note: str) -> AgentNote:
+        """Last write wins (one standing note per agent)."""
+        row = await self._pool.fetchrow(
+            "INSERT INTO agent_notes (agent_id, swarm_id, note) VALUES ($1, $2, $3) "
+            "ON CONFLICT (agent_id) DO UPDATE SET note = EXCLUDED.note, "
+            "swarm_id = EXCLUDED.swarm_id, updated_at = now() "
+            f"RETURNING {NOTE_COLS}", agent_id, swarm_id, note)
+        return _to(AgentNote, row)
+
+    async def get(self, agent_id: str) -> Optional[AgentNote]:
+        row = await self._pool.fetchrow(
+            f"SELECT {NOTE_COLS} FROM agent_notes WHERE agent_id = $1", agent_id)
+        return _to(AgentNote, row) if row else None
+
+    async def list_for_swarm(self, swarm_id: str) -> list[AgentNote]:
+        rows = await self._pool.fetch(
+            f"SELECT {NOTE_COLS} FROM agent_notes WHERE swarm_id = $1 ORDER BY agent_id",
+            swarm_id)
+        return [_to(AgentNote, r) for r in rows]
 
 
 CONNECTED_COLS = ("id, name, protocol, url, endpoint, skill, token, mcp_token_hash, capabilities, "
